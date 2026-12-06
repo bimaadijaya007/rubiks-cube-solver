@@ -1,16 +1,19 @@
 // Rubik's Cube solver — Kociemba's two-phase algorithm, implemented from scratch.
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
 //
 // Strategy: for each scrambled cube, search for the SHORTEST solution the
 // node budget allows. Phase 1 reaches the subgroup G1 (all corners and edges
 // oriented, E-slice edges in the slice) with an IDA* search over the 18 moves,
-// guided by three pruning tables (twist, flip, slice). Phase 2 finishes inside
-// G1 with an IDA* search over the 10 G1 moves, guided by three more pruning
-// tables (corner permutation, U/D-edge permutation, slice-edge permutation).
-// Total lengths are tried ascending from a lower bound, so the first solution
-// found at the smallest completed length is (near-)shortest. Every budget is
-// a NODE count, never the wall clock, so two executions write the same bytes.
+// guided by combined pruning tables (slice x twist, slice x flip,
+// twist x flip). Phase 2 finishes inside G1 with an IDA* search over the
+// 10 G1 moves, guided by three more pruning tables (corner permutation,
+// U/D-edge permutation, slice-edge permutation). The two-phase search runs
+// six ways — the phase-1 subgroup built on each of the cube's three axes
+// (via conjugation by whole-cube rotations, which relabels the move and
+// coordinate tables), on the cube and on its inverse — with the node budget
+// shared between them and later searches capped at the incumbent's length,
+// and every candidate passes through a commutation-aware shortening pass
+// that is kept only when it still solves the cube. Every budget is a NODE
+// count, never the wall clock, so two executions write the same bytes.
 //
 // The cube's move definitions (the six quarter turns as cubie permutations)
 // are the problem's own data: they are what the kit's checker replays, so any
@@ -401,6 +404,7 @@ function init() {
   const all10 = []; for (let k = 0; k < 10; k++) all10.push(k);
   T = {
     twistMove, flipMove, sliceMove, cpMove, epMove, esMove,
+    twistFlip: buildCombinedPrune(2187, 2048, 18, 18, twistMove, flipMove, all18),
     sliceTwist: buildCombinedPrune(495, 2187, 18, 18, sliceMove, twistMove, all18),
     sliceFlip: buildCombinedPrune(495, 2048, 18, 18, sliceMove, flipMove, all18),
     cpEs: buildCombinedPrune(40320, 24, 10, 10, cpMove, esMove, all10),
@@ -507,7 +511,7 @@ function dfsP1(tw, fl, sl, depth, d1, lastFace, path, ctx) {
     return;
   }
   const rem = d1 - depth;
-  const lb = Math.max(T.sliceTwist[sl * 2187 + tw], T.sliceFlip[sl * 2048 + fl]);
+  const lb = Math.max(T.sliceTwist[sl * 2187 + tw], T.sliceFlip[sl * 2048 + fl], T.twistFlip[tw * 2048 + fl]);
   if (lb > rem) return;
   for (const m of NEXT1[lastFace]) {
     path[depth] = m;
@@ -533,16 +537,19 @@ function solveCube(cube, cfg) {
     ctx.p1done = false;
     dfsP1(tw0, fl0, sl0, 0, d1, 6, path, ctx);
   }
-  if (ctx.best === null) return null;
+  if (ctx.best === null) return { moves: null, nodes: ctx.nodes };
   return { moves: simplify(ctx.best), nodes: ctx.nodes };
 }
 
 const DEFAULT_CFG = {
   maxLength: 22,
-  // 20M total nodes (10M per side, two-sided): practice score 698,131 in
-  // ~7.6 s on this VM. 40M only adds ~5k for 2x the time — not worth the
-  // timeout risk on a slower grading container.
-  nodeBudget: 20000000,
+  // 50M nodes per cube for the six-way multi-axis search (three phase-1
+  // axes x cube/inverse, weighted [2,2,1,1,1,1] with carry-over):
+  // practice score 716,323 in ~30 s total for 10 cubes on this VM.
+  // Larger budgets were measured to buy almost nothing per unit time
+  // (400M on one hard cube finds one more move in ~21 s), so this is the
+  // point where the set still fits the runtime target with margin.
+  nodeBudget: 50000000,
   // Caps measured and REMOVED: phase1Collect=100 / phase2AttemptCap=20000
   // made i003 unsolvable (the first 100 G1 states at a depth are the hard
   // ones; the solvable states sit deeper in DFS order, and a valid phase-2
@@ -587,6 +594,101 @@ function invertMoves(moves) {
   });
 }
 
+// ---- Whole-cube rotations, for multi-axis phase 1 ----
+// Conjugating a cube by a rotation R (c' = R^-1 * c * R, in the transform
+// algebra of composeMove) turns the standard UD-axis two-phase search on c'
+// into a two-phase search on c whose phase-1 axis is the rotated axis.
+// A solution of c' maps back move by move through the inverse conjugation.
+// The rotation transforms are built from the facelet geometry: each
+// facelet has a 3D position and an outward normal (x = R, y = U, z = F);
+// a rotation permutes the facelets, and applying that permutation to the
+// solved cube's facelets and reading the cubies back gives R as a cubie
+// transform. Correctness is proven by the dev tests (conjugation commutes
+// with moves, and mapped-back solutions solve the original cube).
+function faceletCoords(i) {
+  const f = (i / 9) | 0;
+  const r = ((i % 9) / 3) | 0;
+  const c = i % 3;
+  // returns [px, py, pz, nx, ny, nz]
+  switch (f) {
+    case 0: return [c - 1, 1, r - 1, 0, 1, 0]; // U: row 0 at B, col 0 at L
+    case 1: return [1, 1 - r, 1 - c, 1, 0, 0]; // R: col 0 at F
+    case 2: return [c - 1, 1 - r, 1, 0, 0, 1]; // F
+    case 3: return [c - 1, -1, 1 - r, 0, -1, 0]; // D: row 0 at F
+    case 4: return [-1, 1 - r, c - 1, -1, 0, 0]; // L: col 0 at B
+    default: return [1 - c, 1 - r, -1, 0, 0, -1]; // B: col 0 at R
+  }
+}
+function rotationPerm(rot) {
+  const dest = new Map();
+  for (let i = 0; i < 54; i++) dest.set(faceletCoords(i).join(','), i);
+  const perm = new Array(54);
+  for (let i = 0; i < 54; i++) {
+    const [px, py, pz, nx, ny, nz] = faceletCoords(i);
+    const a = rot(px, py, pz);
+    const b = rot(nx, ny, nz);
+    perm[i] = dest.get([a[0], a[1], a[2], b[0], b[1], b[2]].join(','));
+  }
+  return perm;
+}
+// Read the cubies of a facelet string whose centers need not be in place
+// (a rotated solved cube): the same identification as cubeFromFacelets,
+// without its center and round-trip checks.
+function extractCubies(s) {
+  const c = solvedCube();
+  for (let i = 0; i < 8; i++) {
+    let ori = 0;
+    while (ori < 3 && s[CORNER_FACELET[i][ori]] !== 'U' && s[CORNER_FACELET[i][ori]] !== 'D') ori++;
+    const col1 = s[CORNER_FACELET[i][(ori + 1) % 3]];
+    const col2 = s[CORNER_FACELET[i][(ori + 2) % 3]];
+    const j = CORNER_COLOR.findIndex((cc) => cc[0] === s[CORNER_FACELET[i][ori]] && cc[1] === col1 && cc[2] === col2);
+    c.cp[i] = j; c.co[i] = ori;
+  }
+  for (let i = 0; i < 12; i++) {
+    const a = s[EDGE_FACELET[i][0]];
+    const b = s[EDGE_FACELET[i][1]];
+    let j = EDGE_COLOR.findIndex((ec) => ec[0] === a && ec[1] === b);
+    let o = 0;
+    if (j < 0) { j = EDGE_COLOR.findIndex((ec) => ec[0] === b && ec[1] === a); o = 1; }
+    c.ep[i] = j; c.eo[i] = o;
+  }
+  return c;
+}
+function transformsEqual(a, b) {
+  for (let i = 0; i < 8; i++) if (a.cp[i] !== b.cp[i] || a.co[i] !== b.co[i]) return false;
+  for (let i = 0; i < 12; i++) if (a.ep[i] !== b.ep[i] || a.eo[i] !== b.eo[i]) return false;
+  return true;
+}
+let ROT = null;
+function rotations() {
+  if (ROT) return ROT;
+  const solvedStr = cubeToFacelets(solvedCube());
+  const defs = [
+    (x, y, z) => [x, -z, y], // about the R-L axis: U -> F (phase-1 axis FB)
+    (x, y, z) => [y, -x, z], // about the F-B axis: U -> R (phase-1 axis LR)
+  ];
+  ROT = defs.map((rot) => {
+    const perm = rotationPerm(rot);
+    const s2 = new Array(54);
+    for (let i = 0; i < 54; i++) s2[perm[i]] = solvedStr[i];
+    const R = extractCubies(s2.join(''));
+    const Rinv = inverseCube(R);
+    const conj = new Int8Array(18); // move on c -> corresponding move on c'
+    const deconj = new Int8Array(18); // move on c' -> move on c (solution map)
+    for (let m = 0; m < 18; m++) {
+      const t = composeMove(composeMove(Rinv, MOVES[m]), R);
+      conj[m] = MOVES.findIndex((mm) => transformsEqual(mm, t));
+      const t2 = composeMove(composeMove(R, MOVES[m]), Rinv);
+      deconj[m] = MOVES.findIndex((mm) => transformsEqual(mm, t2));
+    }
+    return { R, Rinv, conj, deconj };
+  });
+  return ROT;
+}
+function conjCube(c, rot) {
+  return composeMove(composeMove(rot.Rinv, c), rot.R);
+}
+
 // Solve a cube from both sides (the cube and its inverse) with the node
 // budget split between them; returns the shorter valid solution.
 function solveCubeTwoSided(cube, cfg) {
@@ -595,14 +697,105 @@ function solveCubeTwoSided(cube, cfg) {
   const inv = inverseCube(cube);
   const b = solveCube(inv, half);
   let best = null;
-  let nodes = (a ? a.nodes : 0) + (b ? b.nodes : 0);
-  if (a !== null) best = a.moves;
-  if (b !== null) {
+  let nodes = a.nodes + b.nodes;
+  if (a.moves !== null) best = a.moves;
+  if (b.moves !== null) {
     const q = simplify(invertMoves(b.moves));
     if (best === null || q.length < best.length) best = q;
   }
   if (best === null) return null;
   return { moves: best, nodes };
+}
+
+// Commutation-aware shortening: opposite faces turn disjoint cubies, so
+// they commute, and a pattern (f, t1) (g, t2) (f, t3) with g opposite f
+// equals (g, t2) (f, t1 + t3) — always one move shorter, two when
+// t1 + t3 = 0 (mod 4). Interleaved with ordinary same-face merging until
+// a fixpoint. Only ever applied to a candidate that is then verified to
+// still solve the cube, so it can shorten or leave a solution, never
+// break one.
+function simplify2(moves) {
+  let a = simplify(moves).map((m) => [(m / 3) | 0, (m % 3) + 1]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const out = [];
+    for (const [f, t] of a) {
+      const last = out[out.length - 1];
+      if (last && last[0] === f) {
+        const s = (last[1] + t) % 4;
+        out.pop();
+        if (s !== 0) out.push([f, s]);
+        changed = true;
+      } else out.push([f, t]);
+    }
+    a = out;
+    for (let i = 0; i + 2 < a.length; i++) {
+      const [f1, t1] = a[i];
+      const [g, t2] = a[i + 1];
+      const [f2, t3] = a[i + 2];
+      if (f1 === f2 && g === (f1 < 3 ? f1 + 3 : f1 - 3)) {
+        const s = (t1 + t3) % 4;
+        const rep = s === 0 ? [[g, t2]] : [[g, t2], [f1, s]];
+        a = a.slice(0, i).concat(rep, a.slice(i + 3));
+        changed = true;
+        break;
+      }
+    }
+  }
+  return a.map(([f, t]) => f * 3 + (t - 1));
+}
+
+// Solve one cube on every phase-1 axis (UD, FB, LR by conjugation) from
+// both sides (the cube and its inverse): six sub-searches sharing one
+// node budget. Two structural choices make the sharing efficient:
+//   - carry-over: a sub-search that finishes early (it enumerated every
+//     total length under the best it found, so more nodes cannot improve
+//     it) hands its unspent nodes to the ones after it;
+//   - incumbent capping: once a solution of length L is known, later
+//     sub-searches only look for solutions of length < L (their
+//     maxLength), so their nodes hunt improvements, not re-proofs.
+// The UD axis, the proven one, runs first and with double weight.
+// Returns the shortest verified solution found, or null.
+const SUB_WEIGHTS = [2, 2, 1, 1, 1, 1]; // UD, UD-inv, FB, FB-inv, LR, LR-inv
+function solveCubeMulti(cube, cfg) {
+  init();
+  const rots = rotations();
+  const subs = [];
+  for (let ri = -1; ri < rots.length; ri++) {
+    for (const inv of [false, true]) subs.push({ ri, inv });
+  }
+  let remaining = cfg.nodeBudget;
+  let best = null;
+  let totalNodes = 0;
+  const weights = cfg.weights ?? SUB_WEIGHTS;
+  for (let s = 0; s < subs.length; s++) {
+    if (remaining <= 0) break;
+    const { ri, inv } = subs[s];
+    let wLeft = 0;
+    for (let k = s; k < subs.length; k++) wLeft += weights[k];
+    const alloc = Math.max(1, Math.floor((remaining * weights[s]) / wLeft));
+    let state = cube;
+    if (ri >= 0) state = conjCube(state, rots[ri]);
+    if (inv) state = inverseCube(state);
+    const cap = best === null ? (cfg.seedCap !== undefined ? cfg.seedCap : cfg.maxLength) : best.length - 1;
+    const r = solveCube(state, { ...cfg, nodeBudget: alloc, maxLength: cap });
+    totalNodes += r.nodes;
+    remaining -= r.nodes;
+    if (r.moves !== null) {
+      let mv = r.moves;
+      if (inv) mv = invertMoves(mv);
+      if (ri >= 0) mv = mv.map((m) => rots[ri].deconj[m]);
+      mv = simplify(mv);
+      if (best === null || mv.length < best.length) {
+        const cand = simplify2(mv);
+        if (cand.length < mv.length && isSolved(applyMoves(cube, cand))) mv = cand;
+        best = mv;
+      }
+    }
+  }
+  if (best === null) return { moves: null, nodes: totalNodes };
+  return { moves: best, nodes: totalNodes };
 }
 
 // Merge consecutive same-face moves (U U -> U2, U U' -> cancel, ...).
@@ -641,6 +834,9 @@ function simplify(moves) {
 // cube cannot be solved within the node budget (never observed on the
 // practice set), the answer is an empty line rather than a missing file:
 // an unanswered instance still counts as answered-in-format.
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 for (const id of readdirSync(INPUT_DIR).sort()) {
@@ -648,8 +844,8 @@ for (const id of readdirSync(INPUT_DIR).sort()) {
   const cube = cubeFromFacelets(facelets);
   let text = '';
   if (cube !== null) {
-    const r = solveCubeTwoSided(cube, DEFAULT_CFG);
-    if (r !== null) text = r.moves.map((m) => MOVE_NAMES[m]).join(' ');
+    const r = solveCubeMulti(cube, DEFAULT_CFG);
+    if (r.moves !== null) text = r.moves.map((m) => MOVE_NAMES[m]).join(' ');
   }
   mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
   writeFileSync(join(OUTPUT_DIR, id, 'solution.txt'), text + '\n');
